@@ -143,6 +143,13 @@ ExpertPool::ExpertPool(int n_workers, PoolAffinity affinity)
     for (int i = 0; i < n_; ++i) {
         threads_.emplace_back([this, i] { worker(i); });
     }
+    if (n_ <= (int) topo_.worker_cores.size()) {
+        int hinted = 0;
+        for (int i = 0; i < n_; ++i)
+            if (basalt::platform::set_thread_ideal_cpu(threads_[(size_t) i], topo_.worker_cores[(size_t) i])) ++hinted;
+        if (hinted > 0)
+            basalt::log::info("basalt", "expert pool: set ideal physical core for %d workers", hinted);
+    }
 }
 
 ExpertPool::ExpertPool(PoolCount n, PoolAffinity affinity) : ExpertPool(n.workers, affinity) {

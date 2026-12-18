@@ -71,6 +71,9 @@ std::vector<int> core_owners(const std::vector<CpuIdentity>& cpus);
 /// Pins `th` to the listed logical processors. False on failure or where the OS does not expose per-set pinning.
 bool pin_thread_to_cpus(std::thread& th, const std::vector<int>& cpus);
 
+/// Sets the OS scheduler's preferred logical processor for `th` without restricting migration. False on failure or unsupported OS.
+bool set_thread_ideal_cpu(std::thread& th, int cpu);
+
 /// Reduce the calling thread's CPU scheduling priority for optional background work.
 bool lower_thread_priority();
 
