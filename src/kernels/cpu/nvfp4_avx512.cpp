@@ -15,26 +15,10 @@
 #include <immintrin.h>
 
 #include <cmath>
-#include <bit>
 #include <cstring>
 
 namespace basalt::kernels::cpu {
 namespace {
-
-// UE4M3 scale as ggml's dot decodes it (nvfp4_scale in ggml_cpu_dots.c), one entry per 7-bit code.  Built at compile
-// time: this file is compiled for AVX-512, and a static constructor here would run before the CPU is checked.
-struct ScaleLut {
-    float v[128];
-    constexpr ScaleLut() : v{} {
-        for (uint32_t x = 0; x < 128; ++x) {
-            const uint32_t e = x >> 3, m = x & 7;
-            if (x == 0 || x == 0x7F) v[x] = 0.0f;
-            else if (e == 0) v[x] = (float) m * (1.0f / 1024.0f);
-            else v[x] = std::bit_cast<float>((uint32_t) (((e + 119) << 23) | (m << 20)));
-        }
-    }
-};
-constexpr ScaleLut kLut{};
 
 // Magnitude lookup matching |kvalues_fp4[i]| so aw decodes directly from 4-bit codes without vpabsb.
 static constexpr int8_t kabs_fp4[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, 1, 2, 3, 4, 6, 8, 12};
@@ -58,9 +42,10 @@ TokBlk* tok_buf() {
 inline float h2f(uint16_t h) { return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int) h))); }
 
 // One decoded weight block: |w| bytes, the 64-lane negative-weight mask (codes 9..15, matching sign(kvalues_fp4)),
-// and the 16-lane fp32 scale (sub-block s on lanes 4s..4s+3).
+// and the 16-lane fp32 scale (sub-block s on lanes 4s..4s+3), decoded vectorially from UE4M3.
 inline void decode(const block_nvfp4* x, const __m512i abs_vals, const __m256i m4b, const __m512i eight,
-                   const __m512i lane, __m512i& aw, __mmask64& sm, __m512& ws) {
+                   const __m512i lane, const __m128i m7f, const __m128i eight32, const __m128i exp_bias,
+                   const __m128 inv1024, __m512i& aw, __mmask64& sm, __m512& ws) {
     const __m256i q = _mm256_loadu_si256((const __m256i*) x->qs);
     const __m256i lo = _mm256_and_si256(q, m4b);
     const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(q, 4), m4b);
@@ -69,8 +54,14 @@ inline void decode(const block_nvfp4* x, const __m512i abs_vals, const __m256i m
     const __m512i codes = _mm512_shuffle_i64x2(c02_13, c02_13, _MM_SHUFFLE(3, 1, 2, 0));
     aw = _mm512_shuffle_epi8(abs_vals, codes);
     sm = _mm512_cmpgt_epu8_mask(codes, eight);
-    const __m128 s = _mm_setr_ps(kLut.v[x->d[0] & 0x7F], kLut.v[x->d[1] & 0x7F], kLut.v[x->d[2] & 0x7F],
-                                 kLut.v[x->d[3] & 0x7F]);
+    uint32_t raw_d;
+    std::memcpy(&raw_d, x->d, 4);
+    const __m128i d32 = _mm_and_si128(_mm_cvtepu8_epi32(_mm_cvtsi32_si128((int) raw_d)), m7f);
+    const __mmask8 is_norm = _mm_cmpge_epu32_mask(d32, eight32);
+    const __mmask8 not_7f = _mm_cmpneq_epi32_mask(d32, m7f);
+    const __m128 s_norm = _mm_castsi128_ps(_mm_add_epi32(_mm_slli_epi32(d32, 20), exp_bias));
+    const __m128 s_sub = _mm_mul_ps(_mm_cvtepi32_ps(d32), inv1024);
+    const __m128 s = _mm_maskz_mov_ps(not_7f, _mm_mask_blend_ps(is_norm, s_sub, s_norm));
     ws = _mm512_permutexvar_ps(lane, _mm512_castps128_ps512(s));
 }
 
@@ -97,22 +88,46 @@ inline void rows_dot(const block_nvfp4* const* w, int nb, const TokBlk* tb, floa
     const __m512i eight = _mm512_set1_epi8(8);
     const __m512i lane = _mm512_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3);
     const __m512i zero = _mm512_setzero_si512();
+    const __m128i m7f = _mm_set1_epi32(0x7F);
+    const __m128i eight32 = _mm_set1_epi32(8);
+    const __m128i exp_bias = _mm_set1_epi32(119 << 23);
+    const __m128 inv1024 = _mm_set1_ps(1.0f / 1024.0f);
     __m512 acc[R][NT];
     for (int k = 0; k < R; ++k)
         for (int t = 0; t < NT; ++t) acc[k][t] = _mm512_setzero_ps();
     for (int ib = 0; ib < nb; ++ib) {
-        __m512i aw[R];
-        __mmask64 sm[R];
-        __m512 ws[R];
-        for (int k = 0; k < R; ++k) decode(w[k] + ib, abs_vals, m4b, eight, lane, aw[k], sm[k], ws[k]);
+        if (ib + 4 < nb) {
+            for (int k = 0; k < R; ++k) _mm_prefetch((const char*) (w[k] + ib + 4), _MM_HINT_T0);
+        }
         const TokBlk* tk = tb + (size_t) ib * NT;
-        for (int t = 0; t < NT; ++t) {
-            const __m512i a = _mm512_load_si512(&tk[t].a);
-            const __m512 d = _mm512_load_ps(&tk[t].d);
+        if constexpr (R * NT <= 8) {
+            __m512i aw[R];
+            __mmask64 sm[R];
+            __m512 ws[R];
+            for (int k = 0; k < R; ++k)
+                decode(w[k] + ib, abs_vals, m4b, eight, lane, m7f, eight32, exp_bias, inv1024, aw[k], sm[k], ws[k]);
+            for (int t = 0; t < NT; ++t) {
+                const __m512i a = _mm512_load_si512(&tk[t].a);
+                const __m512 d = _mm512_load_ps(&tk[t].d);
+                for (int k = 0; k < R; ++k) {
+                    const __m512i sa = _mm512_mask_sub_epi8(a, sm[k], zero, a);
+                    const __m512i p = _mm512_dpbusd_epi32(zero, aw[k], sa);
+                    acc[k][t] = _mm512_fmadd_ps(_mm512_mul_ps(d, ws[k]), _mm512_cvtepi32_ps(p), acc[k][t]);
+                }
+            }
+        } else {
             for (int k = 0; k < R; ++k) {
-                const __m512i sa = _mm512_mask_sub_epi8(a, sm[k], zero, a);
-                const __m512i p = _mm512_dpbusd_epi32(zero, aw[k], sa);
-                acc[k][t] = _mm512_fmadd_ps(_mm512_mul_ps(d, ws[k]), _mm512_cvtepi32_ps(p), acc[k][t]);
+                __m512i aw;
+                __mmask64 sm;
+                __m512 ws;
+                decode(w[k] + ib, abs_vals, m4b, eight, lane, m7f, eight32, exp_bias, inv1024, aw, sm, ws);
+                for (int t = 0; t < NT; ++t) {
+                    const __m512i a = _mm512_load_si512(&tk[t].a);
+                    const __m512 d = _mm512_load_ps(&tk[t].d);
+                    const __m512i sa = _mm512_mask_sub_epi8(a, sm, zero, a);
+                    const __m512i p = _mm512_dpbusd_epi32(zero, aw, sa);
+                    acc[k][t] = _mm512_fmadd_ps(_mm512_mul_ps(d, ws), _mm512_cvtepi32_ps(p), acc[k][t]);
+                }
             }
         }
     }
@@ -128,8 +143,22 @@ void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, float sg,
     const int nb = n / QK_NVFP4;
     TokBlk* tb = tok_buf();
     prep_tokens<NT>(y, nb, tb);
-    float res[2][kMaxT];
-    for (int r = r0; r < r1; ++r) {
+    float res[4][kMaxT];
+    int r = r0;
+    if constexpr (NT <= 4) {
+        for (; r + 2 <= r1; r += 2) {
+            const block_nvfp4* w[4] = {(const block_nvfp4*) (blob + (size_t) r * gu_row),
+                                       (const block_nvfp4*) (blob + up_off + (size_t) r * gu_row),
+                                       (const block_nvfp4*) (blob + (size_t) (r + 1) * gu_row),
+                                       (const block_nvfp4*) (blob + up_off + (size_t) (r + 1) * gu_row)};
+            rows_dot<4, NT>(w, nb, tb, res);
+            for (int t = 0; t < NT; ++t) {
+                ff[t][r] = swiglu(glu, res[0][t] * sg, res[1][t] * su);
+                ff[t][r + 1] = swiglu(glu, res[2][t] * sg, res[3][t] * su);
+            }
+        }
+    }
+    for (; r < r1; ++r) {
         const block_nvfp4* w[2] = {(const block_nvfp4*) (blob + (size_t) r * gu_row),
                                    (const block_nvfp4*) (blob + up_off + (size_t) r * gu_row)};
         rows_dot<2, NT>(w, nb, tb, res);
@@ -147,8 +176,23 @@ void down_rows(const uint8_t* w0, size_t row_bytes, int n, float sd, const void*
     const int nb = n / QK_NVFP4;
     TokBlk* tb = tok_buf();
     prep_tokens<NT>(y, nb, tb);
-    float res[2][kMaxT];
+    float res[4][kMaxT];
     int r = r0;
+    if constexpr (NT <= 4) {
+        for (; r + 4 <= r1; r += 4) {
+            const block_nvfp4* w[4] = {(const block_nvfp4*) (w0 + (size_t) r * row_bytes),
+                                       (const block_nvfp4*) (w0 + (size_t) (r + 1) * row_bytes),
+                                       (const block_nvfp4*) (w0 + (size_t) (r + 2) * row_bytes),
+                                       (const block_nvfp4*) (w0 + (size_t) (r + 3) * row_bytes)};
+            rows_dot<4, NT>(w, nb, tb, res);
+            for (int t = 0; t < NT; ++t) {
+                out[t][r] = res[0][t] * sd;
+                out[t][r + 1] = res[1][t] * sd;
+                out[t][r + 2] = res[2][t] * sd;
+                out[t][r + 3] = res[3][t] * sd;
+            }
+        }
+    }
     for (; r + 2 <= r1; r += 2) {
         const block_nvfp4* w[2] = {(const block_nvfp4*) (w0 + (size_t) r * row_bytes),
                                    (const block_nvfp4*) (w0 + (size_t) (r + 1) * row_bytes)};

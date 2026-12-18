@@ -287,6 +287,16 @@ bool pin_thread_to_cpus(std::thread& th, const std::vector<int>& cpus) {
     return SetThreadGroupAffinity(th.native_handle(), &affinity, nullptr) != 0;
 }
 
+bool set_thread_ideal_cpu(std::thread& th, int cpu) {
+    if (!th.joinable() || cpu < 0) return false;
+    const int group = cpu / 64;
+    if (group >= GetActiveProcessorGroupCount()) return false;
+    PROCESSOR_NUMBER pn{};
+    pn.Group = static_cast<WORD>(group);
+    pn.Number = static_cast<BYTE>(cpu % 64);
+    return SetThreadIdealProcessorEx(th.native_handle(), &pn, nullptr) != 0;
+}
+
 bool lower_thread_priority() {
     return SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST) != 0;
 }
@@ -561,6 +571,8 @@ bool pin_thread_to_cpus(std::thread& th, const std::vector<int>& cpus) {
     for (int c : cpus) CPU_SET(c, &set);
     return pthread_setaffinity_np(th.native_handle(), sizeof set, &set) == 0;
 }
+
+bool set_thread_ideal_cpu(std::thread&, int) { return false; }
 
 bool lower_thread_priority() {
     errno = 0;
